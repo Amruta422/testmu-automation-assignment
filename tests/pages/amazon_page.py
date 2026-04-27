@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from selenium.common.exceptions import TimeoutException
+from selenium.common.exceptions import NoSuchElementException, StaleElementReferenceException, TimeoutException
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.remote.webdriver import WebDriver
@@ -37,20 +37,37 @@ class AmazonPage:
         self.wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, "div.s-main-slot")))
 
     def open_first_result_with_price(self) -> ProductSummary:
-        result_locator = (
-            By.CSS_SELECTOR,
-            "div.s-main-slot div[data-component-type='s-search-result']:has(.a-price)",
+        results = self.wait.until(
+            EC.presence_of_all_elements_located(
+                (By.CSS_SELECTOR, "div.s-main-slot div[data-component-type='s-search-result']")
+            )
         )
-        result = self.wait.until(EC.presence_of_element_located(result_locator))
 
-        name = result.find_element(By.CSS_SELECTOR, "h2 span").text.strip()
-        price = self._price_text(result)
+        product: ProductSummary | None = None
+        title_link = None
+        for result in results:
+            try:
+                if not result.find_elements(By.CSS_SELECTOR, ".a-price"):
+                    continue
 
-        result.find_element(By.CSS_SELECTOR, "h2 a").click()
+                title_link = self._title_link(result)
+                name = self._title_text(result, title_link)
+                price = self._price_text(result)
+                if name and price:
+                    product = ProductSummary(name=name, price=price)
+                    break
+            except (NoSuchElementException, StaleElementReferenceException):
+                continue
+
+        if product is None or title_link is None:
+            raise AssertionError("Could not find an Amazon search result with a price and product title link.")
+
+        self.driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", title_link)
+        title_link.click()
         self._fail_fast_on_blocker()
         self.wait.until(EC.presence_of_element_located((By.ID, "productTitle")))
 
-        return ProductSummary(name=name, price=price)
+        return product
 
     def add_current_product_to_cart(self) -> None:
         add_to_cart = self.wait.until(EC.element_to_be_clickable((By.ID, "add-to-cart-button")))
@@ -70,6 +87,27 @@ class AmazonPage:
         fraction_elements = root.find_elements(By.CSS_SELECTOR, ".a-price .a-price-fraction")
         fraction = fraction_elements[0].text.strip() if fraction_elements else "00"
         return f"${whole}.{fraction}"
+
+    def _title_link(self, result):
+        selectors = (
+            "h2 a",
+            "a.a-link-normal:has(h2)",
+            "a.a-link-normal[href*='/dp/']",
+            "a.a-link-normal[href*='/gp/product/']",
+        )
+        for selector in selectors:
+            links = [link for link in result.find_elements(By.CSS_SELECTOR, selector) if link.get_attribute("href")]
+            if links:
+                return links[0]
+
+        raise NoSuchElementException("No product title link found in result.")
+
+    def _title_text(self, result, title_link) -> str:
+        title_elements = result.find_elements(By.CSS_SELECTOR, "h2 span")
+        if title_elements:
+            return title_elements[0].text.strip()
+
+        return title_link.text.strip() or (title_link.get_attribute("aria-label") or "").strip()
 
     def _fail_fast_on_blocker(self) -> None:
         try:
